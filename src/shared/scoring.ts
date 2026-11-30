@@ -175,8 +175,15 @@ export function selectTheMixQuestionIds(params: {
   }
 
   // Balance cap: e.g. for 4 packs, ceil(7/4) = 2. Max 2 questions per pack on initial pass.
-  // For 2 packs, ceil(7/2) = 4.
+  // Smaller packs (<= 15 questions) are capped at 1 question in The Mix so they retain
+  // at least 14 questions, allowing players to replay the theme pack with zero question overlap.
   const maxPerPack = Math.max(2, Math.ceil(7 / packIds.length));
+  const getPackCap = (p: string) => {
+    const list = byPack.get(p) ?? [];
+    if (list.length <= 15) return 1;
+    return maxPerPack;
+  };
+
   const picked: string[] = [];
   const pickedSet = new Set<string>();
   const packCounts: Record<string, number> = {};
@@ -189,7 +196,7 @@ export function selectTheMixQuestionIds(params: {
     changed = false;
     for (const p of packOrder) {
       if (picked.length >= 7) break;
-      if (packCounts[p] >= maxPerPack) continue;
+      if (packCounts[p] >= getPackCap(p)) continue;
       const list = shuffledByPack.get(p) ?? [];
       const nextFresh = list.find((q) => !pickedSet.has(q.id) && !excludedIds.has(q.id));
       if (nextFresh) {
@@ -208,7 +215,7 @@ export function selectTheMixQuestionIds(params: {
       changed = false;
       for (const p of packOrder) {
         if (picked.length >= 7) break;
-        if (packCounts[p] >= maxPerPack) continue;
+        if (packCounts[p] >= getPackCap(p)) continue;
         const list = shuffledByPack.get(p) ?? [];
         const nextQ = list.find((q) => !pickedSet.has(q.id));
         if (nextQ) {

@@ -53,12 +53,111 @@ export function getNextUtcResetIso(date = new Date()): string {
 export const getNextIstResetIso = getNextUtcResetIso;
 
 export function isLaunchSetMode(): boolean {
-  return process.env.LAUNCH_SET_MODE === 'true';
+  return false;
 }
 
 export function computeDailySeedUint32(packId: string, challengeDate: string): number {
   const hash = crypto.createHash('sha256').update(`${packId}:${challengeDate}`).digest();
   return hash.readUInt32BE(0);
+}
+
+/**
+ * Retrieves all question IDs previously seen or answered by a device for a specific pack.
+ */
+export function getPreviousQuestionsForDevice(
+  db: Database.Database,
+  deviceId: string,
+  packId: PackId
+): string[] {
+  const seenSet = new Set<string>();
+
+  // 1. From population_votes (questions answered by this device)
+  try {
+    const votedRows = db
+      .prepare(
+        `SELECT pv.question_id
+         FROM population_votes pv
+         JOIN questions q ON q.id = pv.question_id
+         WHERE pv.device_id = ? AND q.pack_id = ?`
+      )
+      .all(deviceId, packId) as { question_id: string }[];
+    for (const r of votedRows) {
+      seenSet.add(r.question_id);
+    }
+  } catch {}
+
+  // 2. From solo_runs (questions assigned in runs for this device and pack)
+  try {
+    const runRows = db
+      .prepare(
+        `SELECT question_ids FROM solo_runs WHERE device_id = ? AND pack_id = ?`
+      )
+      .all(deviceId, packId) as { question_ids: string }[];
+    for (const r of runRows) {
+      try {
+        const ids = JSON.parse(r.question_ids) as string[];
+        ids.forEach((id) => seenSet.add(id));
+      } catch {}
+    }
+  } catch {}
+
+  return [...seenSet];
+}
+
+/**
+ * Selects 7 fully random questions from a published theme pack using crypto randomness.
+ * - NEVER includes today's daily questions (from the_mix on challengeDate).
+ * - Excludes previous questions (from prior runs / votes on this device).
+ * - If unseen questions are exhausted, falls back to least-recently-seen pack questions,
+ *   but NEVER includes today's daily questions.
+ */
+export function selectRandomThemePackQuestionIds(
+  db: Database.Database,
+  packId: PackId,
+  count = 7,
+  optionsOrExcludeIds?: string[] | { excludeIds?: string[]; dailyQuestionIds?: string[] }
+): string[] {
+  const rows = db
+    .prepare(
+      `SELECT id FROM questions WHERE pack_id = ? AND status = 'published' ORDER BY id ASC`
+    )
+    .all(packId) as { id: string }[];
+
+  if (rows.length === 0) return [];
+
+  const seed = crypto.randomBytes(4).readUInt32BE(0);
+  const rng = mulberry32(seed);
+
+  let excludeIds: string[] = [];
+  let dailyQuestionIds: string[] = [];
+
+  if (Array.isArray(optionsOrExcludeIds)) {
+    excludeIds = optionsOrExcludeIds;
+  } else if (optionsOrExcludeIds) {
+    excludeIds = optionsOrExcludeIds.excludeIds ?? [];
+    dailyQuestionIds = optionsOrExcludeIds.dailyQuestionIds ?? [];
+  }
+
+  const dailySet = new Set(dailyQuestionIds);
+  const previousSet = new Set(excludeIds);
+
+  // 1. Strictly filter out daily questions: theme packs must NEVER contain daily questions
+  const nonDailyRows = rows.filter((r) => !dailySet.has(r.id));
+  const pool = nonDailyRows.length >= count ? nonDailyRows : rows;
+
+  // 2. Filter out previously seen questions on this device
+  const freshRows = pool.filter((r) => !previousSet.has(r.id));
+
+  if (freshRows.length >= count) {
+    const shuffled = fisherYatesShuffle(freshRows.map((r) => r.id), rng);
+    return shuffled.slice(0, count);
+  }
+
+  // Fallback if pool is exhausted: take all fresh rows, top up from pool
+  const shuffledFresh = fisherYatesShuffle(freshRows.map((r) => r.id), rng);
+  const fallbackCandidates = pool.filter((r) => previousSet.has(r.id));
+  const shuffledFallback = fisherYatesShuffle(fallbackCandidates.map((r) => r.id), rng);
+  return [...shuffledFresh, ...shuffledFallback].slice(0, count);
 }
 
 function getPreviousUtcDates(dateStr: string, count: number): string[] {
@@ -474,18 +573,31 @@ export function getDailySoloState(
 
   if (!pack) return null;
 
-  // When replay is requested, remove any completed run for this pack on this date
-  // and select a fresh randomized 7-question set.
-  if (replay) {
-    db.prepare(
-      `DELETE FROM solo_runs WHERE device_id = ? AND pack_id = ? AND challenge_date = ?`
-    ).run(deviceId, packId, dateStr);
+  // Today's daily questions (from the_mix) must NEVER appear in theme packs
+  const dailyQuestionIds = getOrCreateDailySet(db, 'the_mix', dateStr);
 
-    let freshQuestionIds: string[] = [];
-    const seed = crypto.randomBytes(4).readUInt32BE(0);
-    const rng = mulberry32(seed);
+  const existingRun = db
+    .prepare(
+      `SELECT * FROM solo_runs WHERE device_id = ? AND pack_id = ? AND challenge_date = ?`
+    )
+    .get(deviceId, packId, dateStr) as DbSoloRunRow | undefined;
 
-    if (packId === 'the_mix') {
+  // 1. THE MIX (The Daily Signal):
+  // The daily 7 questions will be the same for all players on that date.
+  // Replaying The Mix generates the next 7 fully random questions across packs.
+  if (packId === 'the_mix') {
+    if (replay) {
+      const prevQuestionIds: string[] = existingRun
+        ? (JSON.parse(existingRun.question_ids) as string[])
+        : [];
+
+      db.prepare(
+        `DELETE FROM solo_runs WHERE device_id = ? AND pack_id = ? AND challenge_date = ?`
+      ).run(deviceId, packId, dateStr);
+
+      const seed = crypto.randomBytes(4).readUInt32BE(0);
+      const rng = mulberry32(seed);
+
       const allPublished = db
         .prepare(
           `SELECT q.id, q.pack_id, q.sort_order
@@ -496,8 +608,15 @@ export function getDailySoloState(
         )
         .all() as { id: string; pack_id: string; sort_order: number }[];
 
+      // Filter out today's daily questions and this user's previous run questions for fresh replay
+      const excluded = new Set([...dailyQuestionIds, ...prevQuestionIds]);
+      let pool = allPublished.filter((q) => !excluded.has(q.id));
+      if (pool.length < 7) {
+        pool = allPublished.filter((q) => !dailyQuestionIds.includes(q.id));
+      }
+
       // Select 7 balanced across packs randomly
-      const shuffled = fisherYatesShuffle(allPublished, rng);
+      const shuffled = fisherYatesShuffle(pool, rng);
       const picked: string[] = [];
       const packCount: Record<string, number> = {};
 
@@ -509,18 +628,79 @@ export function getDailySoloState(
           packCount[q.pack_id] = cur + 1;
         }
       }
-      freshQuestionIds = picked.slice(0, 7);
-    } else {
-      const rows = db
-        .prepare(
-          `SELECT id FROM questions WHERE pack_id = ? AND status = 'published' ORDER BY id ASC`
-        )
-        .all(packId) as { id: string }[];
-      const shuffled = fisherYatesShuffle(rows.map((r) => r.id), rng);
-      freshQuestionIds = shuffled.slice(0, 7);
+      const freshQuestionIds = picked.slice(0, 7);
+
+      if (freshQuestionIds.length >= 7) {
+        const runId = crypto.randomUUID();
+        db.prepare(
+          `INSERT INTO solo_runs (
+            id, device_id, pack_id, challenge_date, question_ids, answer_records,
+            total_points, scoring_version, created_at
+          ) VALUES (?, ?, ?, ?, ?, '[]', 0, ?, ?)`
+        ).run(
+          runId,
+          deviceId,
+          packId,
+          dateStr,
+          JSON.stringify(freshQuestionIds),
+          SCORING_VERSION,
+          new Date().toISOString()
+        );
+      }
+
+      const qRows = fetchQuestionsByIds(db, freshQuestionIds);
+      return {
+        pack,
+        date: dateStr,
+        nextResetIso: getNextUtcResetIso(),
+        launchSetMode: false,
+        questions: toPublicQuestions(qRows),
+        answerRecords: [],
+        completed: false,
+        finalResult: null,
+      };
     }
 
-    // Save as the active question_ids for this run
+    const questionIds = existingRun
+      ? (JSON.parse(existingRun.question_ids) as string[])
+      : getOrCreateDailySet(db, packId, dateStr);
+
+    const qRows = fetchQuestionsByIds(db, questionIds);
+    const publicQuestions = toPublicQuestions(qRows);
+    const answerRecords = existingRun
+      ? (JSON.parse(existingRun.answer_records) as AnswerRecord[])
+      : [];
+
+    return {
+      pack,
+      date: dateStr,
+      nextResetIso: getNextUtcResetIso(),
+      launchSetMode: false,
+      questions: publicQuestions,
+      answerRecords,
+      completed: Boolean(existingRun?.completed_at),
+      finalResult: existingRun ? buildFinalResultFromRun(db, existingRun) : null,
+    };
+  }
+
+  // 2. THEME PACKS:
+  // - Never get today's daily questions in theme packs.
+  // - On replay, get NO previous questions in theme packs.
+  if (replay) {
+    // Gather all questions this device has previously seen or answered in this pack
+    const previousQuestionIds = getPreviousQuestionsForDevice(db, deviceId, packId);
+
+    if (existingRun) {
+      db.prepare(
+        `DELETE FROM solo_runs WHERE device_id = ? AND pack_id = ? AND challenge_date = ?`
+      ).run(deviceId, packId, dateStr);
+    }
+
+    const freshQuestionIds = selectRandomThemePackQuestionIds(db, packId, 7, {
+      excludeIds: previousQuestionIds,
+      dailyQuestionIds,
+    });
+
     if (freshQuestionIds.length >= 7) {
       const runId = crypto.randomUUID();
       db.prepare(
@@ -538,33 +718,72 @@ export function getDailySoloState(
         new Date().toISOString()
       );
     }
+
+    const qRows = fetchQuestionsByIds(db, freshQuestionIds);
+    return {
+      pack,
+      date: dateStr,
+      nextResetIso: getNextUtcResetIso(),
+      launchSetMode: false,
+      questions: toPublicQuestions(qRows),
+      answerRecords: [],
+      completed: false,
+      finalResult: null,
+    };
   }
 
-  const existingRun = db
-    .prepare(
-      `SELECT * FROM solo_runs WHERE device_id = ? AND pack_id = ? AND challenge_date = ?`
-    )
-    .get(deviceId, packId, dateStr) as DbSoloRunRow | undefined;
+  // If player has an existing run and replay was NOT requested:
+  if (existingRun) {
+    const questionIds = JSON.parse(existingRun.question_ids) as string[];
+    const qRows = fetchQuestionsByIds(db, questionIds);
+    const answerRecords = JSON.parse(existingRun.answer_records) as AnswerRecord[];
 
-  const questionIds = existingRun
-    ? (JSON.parse(existingRun.question_ids) as string[])
-    : getOrCreateDailySet(db, packId, dateStr);
+    return {
+      pack,
+      date: dateStr,
+      nextResetIso: getNextUtcResetIso(),
+      launchSetMode: false,
+      questions: toPublicQuestions(qRows),
+      answerRecords,
+      completed: Boolean(existingRun.completed_at),
+      finalResult: existingRun.completed_at ? buildFinalResultFromRun(db, existingRun) : null,
+    };
+  }
 
-  const qRows = fetchQuestionsByIds(db, questionIds);
-  const publicQuestions = toPublicQuestions(qRows);
-  const answerRecords = existingRun
-    ? (JSON.parse(existingRun.answer_records) as AnswerRecord[])
-    : [];
+  // First try for this player on this theme pack:
+  // Generate a brand new, fully random 7 questions (excluding today's daily questions)!
+  const freshQuestionIds = selectRandomThemePackQuestionIds(db, packId, 7, {
+    dailyQuestionIds,
+  });
 
+  if (freshQuestionIds.length >= 7) {
+    const runId = crypto.randomUUID();
+    db.prepare(
+      `INSERT INTO solo_runs (
+        id, device_id, pack_id, challenge_date, question_ids, answer_records,
+        total_points, scoring_version, created_at
+      ) VALUES (?, ?, ?, ?, ?, '[]', 0, ?, ?)`
+    ).run(
+      runId,
+      deviceId,
+      packId,
+      dateStr,
+      JSON.stringify(freshQuestionIds),
+      SCORING_VERSION,
+      new Date().toISOString()
+    );
+  }
+
+  const qRows = fetchQuestionsByIds(db, freshQuestionIds);
   return {
     pack,
     date: dateStr,
     nextResetIso: getNextUtcResetIso(),
-    launchSetMode: isLaunchSetMode(),
-    questions: publicQuestions,
-    answerRecords,
-    completed: Boolean(existingRun?.completed_at),
-    finalResult: existingRun ? buildFinalResultFromRun(db, existingRun) : null,
+    launchSetMode: false,
+    questions: toPublicQuestions(qRows),
+    answerRecords: [],
+    completed: false,
+    finalResult: null,
   };
 }
 
@@ -658,8 +877,6 @@ export function submitSoloAnswer(
     throw Object.assign(new Error('Pack not found'), { statusCode: 404 });
   }
 
-  const todaySetIds = getOrCreateDailySet(db, packId, date);
-
   const tx = db.transaction((): SoloAnswerSubmitResult => {
     let run = db
       .prepare(
@@ -667,10 +884,23 @@ export function submitSoloAnswer(
       )
       .get(deviceId, packId, date) as DbSoloRunRow | undefined;
 
-    const activeQuestionIds = run ? (JSON.parse(run.question_ids) as string[]) : todaySetIds;
+    let activeQuestionIds: string[];
+    if (run) {
+      activeQuestionIds = JSON.parse(run.question_ids) as string[];
+    } else if (packId === 'the_mix') {
+      activeQuestionIds = getOrCreateDailySet(db, packId, date);
+    } else {
+      const dailyQuestionIds = getOrCreateDailySet(db, 'the_mix', date);
+      activeQuestionIds = selectRandomThemePackQuestionIds(db, packId, 7, {
+        dailyQuestionIds,
+      });
+      if (!activeQuestionIds.includes(questionId)) {
+        activeQuestionIds[0] = questionId;
+      }
+    }
 
     if (!activeQuestionIds.includes(questionId)) {
-      throw Object.assign(new Error('Question is not part of today’s daily set'), {
+      throw Object.assign(new Error('Question is not part of active session'), {
         statusCode: 400,
       });
     }

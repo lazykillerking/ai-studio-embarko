@@ -1790,15 +1790,30 @@ export default function App() {
                     }}
                   >
                     <span className="theme-card-tag">
-                      {p.id === 'the_mix' ? 'SHUFFLED' : p.id === 'neon_coast' ? 'NIGHTLIFE' : 'CAMPUS'}
+                      {p.id === 'the_mix'
+                        ? 'SHUFFLED'
+                        : p.id === 'neon_coast'
+                          ? 'NIGHTLIFE'
+                          : p.id === 'campus_chaos'
+                            ? 'CAMPUS'
+                            : p.id === 'everyday_life'
+                              ? 'ROUTINES'
+                              : p.id === 'moral_mayhem'
+                                ? 'ETHICS'
+                                : p.id === 'pop_culture'
+                                  ? 'CULTURE'
+                                  : p.id === 'social_circuit'
+                                    ? 'SOCIAL'
+                                    : 'THEME'}
                     </span>
                     <b>{p.name}</b>
                     <span className="theme-card-desc">
-                      {p.id === 'the_mix'
-                        ? 'General chaos, everyday dilemmas, and unexpected cross-roads.'
-                        : p.id === 'neon_coast'
-                          ? 'Midnight drives, clubs, neon streets, and after-hours decisions.'
-                          : 'Dorm life, dining halls, late-night cram sessions, and campus survival.'}
+                      {p.description ||
+                        (p.id === 'the_mix'
+                          ? 'General chaos, everyday dilemmas, and unexpected cross-roads.'
+                          : p.id === 'neon_coast'
+                            ? 'Midnight drives, clubs, neon streets, and after-hours decisions.'
+                            : 'Dorm life, dining halls, late-night cram sessions, and campus survival.')}
                     </span>
                     <span className="theme-card-play">PLAY PACK →</span>
                   </button>

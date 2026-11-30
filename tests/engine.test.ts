@@ -62,6 +62,179 @@ describe('1. Daily determinism, exclusion window & LAUNCH_SET_MODE', () => {
     expect(d2).toEqual(d1);
     db.close();
   });
+
+  it('theme packs return random 7 questions for everyone on their first try', () => {
+    const db = makeTestDb();
+    const devA = crypto.randomUUID();
+    const devB = crypto.randomUUID();
+
+    const stateA = getDailySoloState(db, 'campus_chaos', devA, '2026-11-22');
+    const stateB = getDailySoloState(db, 'campus_chaos', devB, '2026-11-22');
+
+    expect(stateA?.questions).toHaveLength(7);
+    expect(stateB?.questions).toHaveLength(7);
+
+    const sequentialFirst7 = ['cc_001', 'cc_002', 'cc_003', 'cc_004', 'cc_005', 'cc_006', 'cc_007'];
+    const idsA = stateA!.questions.map((q) => q.id);
+    const idsB = stateB!.questions.map((q) => q.id);
+
+    // First try must NOT be pinned to sequential sort_order 1..7
+    expect(idsA).not.toEqual(sequentialFirst7);
+    expect(idsB).not.toEqual(sequentialFirst7);
+    db.close();
+  });
+
+  it('theme packs generate a new random 7 questions on second try', () => {
+    const db = makeTestDb();
+    const dev = crypto.randomUUID();
+
+    // First try
+    const try1 = getDailySoloState(db, 'neon_coast', dev, '2026-11-22');
+    expect(try1?.questions).toHaveLength(7);
+    const try1Ids = try1!.questions.map((q) => q.id);
+
+    // Complete try 1
+    for (let i = 0; i < 7; i++) {
+      submitSoloAnswer(db, {
+        deviceId: dev,
+        packId: 'neon_coast',
+        date: '2026-11-22',
+        questionId: try1Ids[i],
+        optionIndex: 0,
+      });
+    }
+
+    // Second try: starting neon_coast again with replay
+    const try2 = getDailySoloState(db, 'neon_coast', dev, '2026-11-22', true);
+    expect(try2?.completed).toBe(false);
+    expect(try2?.questions).toHaveLength(7);
+    const try2Ids = try2!.questions.map((q) => q.id);
+
+    // Second try should be different and random
+    expect(try2Ids).not.toEqual(try1Ids);
+    db.close();
+  });
+
+  it('never includes today daily questions in theme packs', () => {
+    const db = makeTestDb();
+    const dev = crypto.randomUUID();
+    const date = '2026-11-25';
+
+    // Get today's daily questions
+    const dailyState = getDailySoloState(db, 'the_mix', dev, date);
+    expect(dailyState?.questions).toHaveLength(7);
+    const dailyIds = new Set(dailyState!.questions.map((q) => q.id));
+
+    // Check multiple theme packs on the same date
+    const packs = ['campus_chaos', 'neon_coast', 'everyday_life', 'social_circuit', 'moral_mayhem', 'pop_culture'] as const;
+    for (const packId of packs) {
+      const themeState = getDailySoloState(db, packId, crypto.randomUUID(), date);
+      expect(themeState?.questions).toHaveLength(7);
+      for (const q of themeState!.questions) {
+        expect(dailyIds.has(q.id)).toBe(false);
+      }
+    }
+    db.close();
+  });
+
+  it('when you replay a theme pack you get NO previous questions (zero overlap)', () => {
+    const db = makeTestDb();
+    const dev = crypto.randomUUID();
+    const date = '2026-11-25';
+
+    // Get today's daily questions
+    const dailyState = getDailySoloState(db, 'the_mix', dev, date);
+    const dailyIds = new Set(dailyState!.questions.map((q) => q.id));
+
+    // Try 1 on campus_chaos
+    const try1 = getDailySoloState(db, 'campus_chaos', dev, date);
+    expect(try1?.questions).toHaveLength(7);
+    const try1Ids = try1!.questions.map((q) => q.id);
+    const try1Set = new Set(try1Ids);
+
+    // Try 1 must not contain daily questions
+    for (const id of try1Ids) {
+      expect(dailyIds.has(id)).toBe(false);
+    }
+
+    // Answer all 7 questions
+    for (let i = 0; i < 7; i++) {
+      submitSoloAnswer(db, {
+        deviceId: dev,
+        packId: 'campus_chaos',
+        date,
+        questionId: try1Ids[i],
+        optionIndex: 0,
+      });
+    }
+
+    // Try 2 (replay)
+    const try2 = getDailySoloState(db, 'campus_chaos', dev, date, true);
+    expect(try2?.questions).toHaveLength(7);
+    const try2Ids = try2!.questions.map((q) => q.id);
+
+    // ZERO overlap with try 1 and ZERO overlap with daily!
+    for (const id of try2Ids) {
+      expect(try1Set.has(id)).toBe(false);
+      expect(dailyIds.has(id)).toBe(false);
+    }
+
+    // Also test neon_coast (15-question pack) has 0 overlap on replay
+    const ncTry1 = getDailySoloState(db, 'neon_coast', dev, date);
+    const ncTry1Ids = ncTry1!.questions.map((q) => q.id);
+    const ncTry1Set = new Set(ncTry1Ids);
+    for (let i = 0; i < 7; i++) {
+      submitSoloAnswer(db, {
+        deviceId: dev,
+        packId: 'neon_coast',
+        date,
+        questionId: ncTry1Ids[i],
+        optionIndex: 0,
+      });
+    }
+    const ncTry2 = getDailySoloState(db, 'neon_coast', dev, date, true);
+    for (const id of ncTry2!.questions.map((q) => q.id)) {
+      expect(ncTry1Set.has(id)).toBe(false);
+      expect(dailyIds.has(id)).toBe(false);
+    }
+
+    // Also test social_circuit (40-question pack) across 3 consecutive replays: 0 overlap
+    const scDev = crypto.randomUUID();
+    const scTry1 = getDailySoloState(db, 'social_circuit', scDev, date);
+    const scTry1Set = new Set(scTry1!.questions.map((q) => q.id));
+    for (const id of scTry1!.questions.map((q) => q.id)) {
+      expect(dailyIds.has(id)).toBe(false);
+      submitSoloAnswer(db, { deviceId: scDev, packId: 'social_circuit', date, questionId: id, optionIndex: 0 });
+    }
+    const scTry2 = getDailySoloState(db, 'social_circuit', scDev, date, true);
+    const scTry2Set = new Set(scTry2!.questions.map((q) => q.id));
+    for (const id of scTry2!.questions.map((q) => q.id)) {
+      expect(scTry1Set.has(id)).toBe(false);
+      expect(dailyIds.has(id)).toBe(false);
+      submitSoloAnswer(db, { deviceId: scDev, packId: 'social_circuit', date, questionId: id, optionIndex: 0 });
+    }
+    const scTry3 = getDailySoloState(db, 'social_circuit', scDev, date, true);
+    for (const id of scTry3!.questions.map((q) => q.id)) {
+      expect(scTry1Set.has(id)).toBe(false);
+      expect(scTry2Set.has(id)).toBe(false);
+      expect(dailyIds.has(id)).toBe(false);
+    }
+
+    db.close();
+  });
+
+  it('daily signal replaying generates fresh randomized 7 questions (the next 7)', () => {
+    const db = makeTestDb();
+    const dev = crypto.randomUUID();
+
+    const daily1 = getDailySoloState(db, 'the_mix', dev, '2026-11-22');
+    const replayDaily = getDailySoloState(db, 'the_mix', dev, '2026-11-22', true);
+
+    expect(daily1?.questions).toHaveLength(7);
+    expect(replayDaily?.questions).toHaveLength(7);
+    expect(replayDaily!.questions.map((q) => q.id)).not.toEqual(daily1!.questions.map((q) => q.id));
+    db.close();
+  });
 });
 
 describe('2. Sample-size gates (N = 0 to 20), tiers & immutability', () => {
